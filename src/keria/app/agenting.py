@@ -1094,6 +1094,8 @@ def loadEnds(app):
 
     statesEnd = KeyStateCollectionEnd()
     app.add_route("/states", statesEnd)
+    signedStatesEnd = SignedKeyStateCollectionEnd()
+    app.add_route("/states/signed", signedStatesEnd)
 
     eventsEnd = KeyEventCollectionEnd()
     app.add_route("/events", eventsEnd)
@@ -1246,6 +1248,79 @@ class HealthEnd:
     def on_get(self, req, resp):
         resp.status = falcon.HTTP_OK
         resp.media = {"message": f"Health is okay. Time is {nowIso8601()}"}
+
+
+class SignedKeyStateCollectionEnd:
+    """ Witness-signed key state replies the agent holds for an identifier """
+
+    @staticmethod
+    def on_post(req, rep):
+        """ Ask each witness of an identifier for its signed key state (qry route ksn).
+
+        The agent sends each witness its own key event log, its controller end role and location
+        (so the witness can deliver the reply), then a ksn query signed by the agent.
+        Replies arrive asynchronously; read them with GET.
+
+        Parameters:
+            req (Request): falcon.Request HTTP request, body {"pre": str, "wits": [str] optional}
+            rep (Response): falcon.Response HTTP response
+        """
+        agent = req.context.agent
+        body = req.get_media()
+        pre = httping.getRequiredParam(body, "pre")
+        if pre not in agent.hby.kevers:
+            raise falcon.HTTPNotFound(description=f"unknown identifier {pre}")
+
+        kever = agent.hby.kevers[pre]
+        wits = body.get("wits", kever.wits)
+        hab = agent.agentHab
+        intro = hab.replyToOobi(aid=hab.pre, role=kering.Roles.controller)
+        for wit in wits:
+            witer = agenting.messenger(hab, wit)
+            witer.msgs.append(bytearray(intro))
+            witer.msgs.append(bytearray(hab.query(pre, src=wit, route="ksn", query=dict(s="0", fn="0"))))
+            agent.witq.extend([witer])
+
+        rep.status = falcon.HTTP_202
+        rep.media = dict(pre=pre, wits=list(wits))
+
+    @staticmethod
+    def on_get(req, rep):
+        """ Return, as a CESR stream, the latest /ksn reply from each source for an identifier,
+        each followed by the non-transferable signature couples the agent accepted with it.
+
+        Parameters:
+            req (Request): falcon.Request HTTP request, query parameter pre (required)
+            rep (Response): falcon.Response HTTP response
+        """
+        agent = req.context.agent
+        pre = req.params.get("pre")
+        if pre is None:
+            raise falcon.HTTPBadRequest(description="required parameter 'pre' missing")
+
+        latest = dict()
+        for (keys, serder) in agent.hby.db.rpys.getItemIter():
+            ked = serder.ked
+            if not ked.get("r", "").startswith("/ksn/") or ked.get("a", {}).get("i") != pre:
+                continue
+            route = ked["r"]
+            if route not in latest or ked["dt"] > latest[route].ked["dt"]:
+                latest[route] = serder
+
+        msgs = bytearray()
+        for route in sorted(latest):
+            serder = latest[route]
+            cigars = []
+            for verfer, cigar in agent.hby.db.scgs.get(keys=(serder.said,)):
+                cigar.verfer = verfer
+                cigars.append(cigar)
+            if not cigars:
+                continue
+            msgs.extend(eventing.messagize(serder, cigars=cigars))
+
+        rep.status = falcon.HTTP_200
+        rep.content_type = "application/cesr"
+        rep.data = bytes(msgs)
 
 
 class KeyStateCollectionEnd:
